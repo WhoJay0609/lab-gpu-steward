@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lab-gpu-steward"
+version = "0.1.0"
+description = "Shared multi-GPU timing attestation, vLLM memory-ladder launcher, and evidence-safe artifact GC for Codex and Antigravity agents."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "WhoJay0609" }]
+dependencies = []
+
+[project.scripts]
+lab-gpu-steward = "lab_gpu_steward.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
