@@ -34,6 +34,10 @@ class VllmLadderTests(unittest.TestCase):
         self.assertEqual(cmd1[-1], "0.97")
         cmd2 = format_vllm_command(["vllm", "serve", "m"], 0.95)
         self.assertEqual(cmd2[-2:], ["--gpu-memory-utilization", "0.95"])
+        cmd3 = format_vllm_command(["vllm", "serve", "m", "--gpu-memory-utilization", "0.98"], 0.95)
+        self.assertEqual(cmd3[-2:], ["--gpu-memory-utilization", "0.95"])
+        cmd4 = format_vllm_command(["vllm", "serve", "m", "--gpu-memory-utilization=0.98"], 0.95)
+        self.assertEqual(cmd4[-1], "--gpu-memory-utilization=0.95")
 
     def test_dry_run_plan_estimates_fit(self):
         plan = build_ladder_plan(

@@ -114,8 +114,12 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
-    lease_dir = Path(args["lease_dir"]) if args.get("lease_dir") else None
+def _dispatch_tool(
+    name: str,
+    args: dict[str, Any],
+    default_lease_dir: Path | None = None,
+) -> dict[str, Any]:
+    lease_dir = Path(args["lease_dir"]) if args.get("lease_dir") else default_lease_dir
     store = LeaseStore(lease_dir)
 
     if name == "gpu_status":
@@ -124,8 +128,11 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return snap
 
     if name == "gpu_select":
+        allow_shared = args.get("allow_shared", True)
+        if not isinstance(allow_shared, bool):
+            raise ValueError("allow_shared must be a boolean")
         snap = query_gpus()
-        leases = {item["gpu_uuid"]: item for item in store.list_leases()["active"]}
+        leases = store.active_by_gpu()
         return select_gpu(
             snap,
             mode=str(args.get("mode", "timing")),
@@ -135,7 +142,7 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             excluded_uuids=set(args.get("exclude_uuids") or []),
             active_leases=leases,
             protected_process_patterns=tuple(args.get("protect_processes") or []),
-            allow_shared=bool(args.get("allow_shared", True)),
+            allow_shared=allow_shared,
         )
 
     if name == "gpu_attest":
@@ -181,13 +188,17 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     raise KeyError(f"Unknown tool: {name}")
 
 
-def handle_rpc_request(msg: dict[str, Any]) -> dict[str, Any] | None:
+def handle_rpc_request(
+    msg: dict[str, Any],
+    default_lease_dir: Path | None = None,
+) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 request object; return None for notifications."""
     method = msg.get("method")
+    has_id = "id" in msg and msg.get("id") is not None
     msg_id = msg.get("id")
     params = msg.get("params") or {}
 
-    if method == "notifications/initialized" or (msg_id is None and str(method).startswith("notifications/")):
+    if not has_id:
         return None
 
     if method == "initialize":
@@ -211,7 +222,7 @@ def handle_rpc_request(msg: dict[str, Any]) -> dict[str, Any] | None:
         tool_name = params.get("name")
         arguments = params.get("arguments") or {}
         try:
-            payload = _dispatch_tool(str(tool_name), arguments)
+            payload = _dispatch_tool(str(tool_name), arguments, default_lease_dir=default_lease_dir)
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -266,7 +277,11 @@ def _write_message(stream: BinaryIO, payload: dict[str, Any], framing: str) -> N
     stream.flush()
 
 
-def serve_stdio(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None) -> int:
+def serve_stdio(
+    stdin: BinaryIO | None = None,
+    stdout: BinaryIO | None = None,
+    default_lease_dir: Path | None = None,
+) -> int:
     in_stream = stdin or sys.stdin.buffer
     out_stream = stdout or sys.stdout.buffer
     while True:
@@ -281,6 +296,8 @@ def serve_stdio(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None) -
             continue
         if msg is None:
             return 0
-        resp = handle_rpc_request(msg)
+        if not isinstance(msg, dict):
+            continue
+        resp = handle_rpc_request(msg, default_lease_dir=default_lease_dir)
         if resp is not None:
             _write_message(out_stream, resp, framing)

@@ -198,10 +198,30 @@ def plan_and_run_gc(
     if apply:
         for item in delete_dirs:
             dpath = Path(item["abs_path"])
-            if dpath.exists():
-                shutil.rmtree(dpath)
-                reclaimed_bytes += item["bytes"]
-                executed_deletes.append({"path": item["path"], "kind": "dir", "bytes": item["bytes"]})
+            if not dpath.exists():
+                continue
+            dir_reclaimed = 0
+            for sub_root, sub_dirs, sub_files in os.walk(dpath, topdown=False):
+                sub_path = Path(sub_root)
+                if ".git" in sub_path.parts:
+                    continue
+                for sf in sub_files:
+                    sfp = sub_path / sf
+                    if _matches_any(sf, PROTECTED_FILE_PATTERNS):
+                        continue
+                    try:
+                        sz = sfp.stat().st_size if not sfp.is_symlink() else 0
+                        sfp.unlink()
+                        dir_reclaimed += sz
+                    except OSError:
+                        continue
+                try:
+                    if not any(sub_path.iterdir()):
+                        sub_path.rmdir()
+                except OSError:
+                    pass
+            reclaimed_bytes += dir_reclaimed
+            executed_deletes.append({"path": item["path"], "kind": "dir", "bytes": dir_reclaimed})
 
         for item in delete_files:
             fpath = Path(item["abs_path"])

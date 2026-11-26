@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -17,7 +18,6 @@ OOM_PATTERNS = (
     "cuda out of memory",
     "outofmemoryerror",
     "no available memory for the cache blocks",
-    "free memory on device",
     "is less than desired gpu memory utilization",
     "gpu blocks: 0",
     "not enough memory for kv cache",
@@ -39,11 +39,28 @@ def parse_ladder(raw: str | Sequence[float]) -> list[float]:
 
 
 def format_vllm_command(base_cmd: Sequence[str], util: float) -> list[str]:
-    util_str = f"{util:.2f}".rstrip("0").rstrip(".") if util != int(util) else f"{util:.1f}"
+    util_str = f"{util:g}"
     if any("{util}" in token for token in base_cmd):
         return [token.replace("{util}", util_str) for token in base_cmd]
-    cmd = list(base_cmd)
-    if "--gpu-memory-utilization" not in cmd:
+    cmd: list[str] = []
+    replaced = False
+    i = 0
+    tokens = list(base_cmd)
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--gpu-memory-utilization":
+            cmd.extend(["--gpu-memory-utilization", util_str])
+            replaced = True
+            i += 2 if i + 1 < len(tokens) else 1
+            continue
+        if tok.startswith("--gpu-memory-utilization="):
+            cmd.append(f"--gpu-memory-utilization={util_str}")
+            replaced = True
+            i += 1
+            continue
+        cmd.append(tok)
+        i += 1
+    if not replaced:
         cmd.extend(["--gpu-memory-utilization", util_str])
     return cmd
 
@@ -67,7 +84,7 @@ def build_ladder_plan(
         cmd = format_vllm_command(base_cmd, util)
         feasible_estimate: bool | None = None
         if gpu_free_mib is not None and gpu_total_mib:
-            feasible_estimate = (gpu_free_mib / gpu_total_mib) >= (util - 0.02)
+            feasible_estimate = (gpu_free_mib / gpu_total_mib) >= util
         steps.append(
             {
                 "rung": rung_index,
@@ -91,6 +108,26 @@ def _default_health_check(url: str) -> bool:
             return 200 <= resp.status < 300
     except (urllib.error.URLError, OSError, ValueError):
         return False
+
+
+def _terminate_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (OSError, TypeError, AttributeError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, TypeError, AttributeError):
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
 
 
 def launch_with_ladder(
@@ -118,6 +155,15 @@ def launch_with_ladder(
     if dry_run:
         return {"status": "dry_run", "ok": True, "plan": plan}
 
+    if health_url and health_check_fn(health_url):
+        return {
+            "status": "health_endpoint_already_active",
+            "ok": False,
+            "gpu_uuid": gpu_uuid,
+            "message": f"Health URL {health_url} is already healthy before launch; refusing to attach to an existing server.",
+            "attempts": [],
+        }
+
     attempts: list[dict] = []
     for step in plan["steps"]:
         util = step["gpu_memory_utilization"]
@@ -125,17 +171,20 @@ def launch_with_ladder(
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = gpu_uuid
 
-        proc = popen_fn(
-            cmd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
-        )
-
-        deadline = time.monotonic() + startup_timeout
         if health_url:
+            log_file = tempfile.NamedTemporaryFile(prefix="vllm_launch_", suffix=".log", delete=False)
+            log_path = log_file.name
+            proc = popen_fn(
+                cmd,
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
+            )
+            log_file.close()
+
+            deadline = time.monotonic() + startup_timeout
             ready = False
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -144,32 +193,58 @@ def launch_with_ladder(
                     ready = True
                     break
                 time.sleep(poll_interval)
+
             if ready:
-                attempts.append({"util": util, "result": "ready", "pid": proc.pid})
+                attempts.append({"util": util, "result": "ready", "pid": proc.pid, "log_path": log_path})
                 return {
                     "status": "started",
                     "ok": True,
                     "gpu_uuid": gpu_uuid,
                     "selected_util": util,
                     "pid": proc.pid,
+                    "log_path": log_path,
                     "command": cmd,
                     "attempts": attempts,
                 }
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except OSError:
-                    proc.terminate()
-                try:
-                    out, _ = proc.communicate(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    out, _ = proc.communicate()
-                attempts.append({"util": util, "result": "startup_timeout", "tail": (out or "")[-400:]})
-                continue
-            out, _ = proc.communicate()
+
+            timed_out = proc.poll() is None
+            if timed_out:
+                _terminate_proc(proc)
+            try:
+                out = open(log_path, encoding="utf-8", errors="replace").read()
+            except OSError:
+                out = ""
+
+            if timed_out:
+                attempts.append({"util": util, "result": "startup_timeout", "log_path": log_path, "tail": out[-400:]})
+                return {
+                    "status": "startup_timeout",
+                    "ok": False,
+                    "gpu_uuid": gpu_uuid,
+                    "failed_util": util,
+                    "attempts": attempts,
+                }
         else:
-            out, _ = proc.communicate(timeout=startup_timeout)
+            proc = popen_fn(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                out, _ = proc.communicate(timeout=startup_timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_proc(proc)
+                attempts.append({"util": util, "result": "startup_timeout"})
+                return {
+                    "status": "startup_timeout",
+                    "ok": False,
+                    "gpu_uuid": gpu_uuid,
+                    "failed_util": util,
+                    "attempts": attempts,
+                }
 
         rc = proc.returncode
         tail = (out or "")[-500:]

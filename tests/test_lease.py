@@ -45,10 +45,19 @@ class LeaseStoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store = LeaseStore(Path(td))
             my_pid = os.getpid()
+            # Use parent PID (guaranteed alive) as second distinct holder
+            other_pid = os.getppid()
             r1 = store.acquire("GPU-3333", mode="accuracy", owner="agent-a", pid=my_pid, shared=True)
-            r2 = store.acquire("GPU-3333", mode="accuracy", owner="agent-b", pid=my_pid, shared=True)
+            r2 = store.acquire("GPU-3333", mode="accuracy", owner="agent-b", pid=other_pid, shared=True)
             self.assertTrue(r1["acquired"])
             self.assertTrue(r2["acquired"])
+            self.assertEqual(len(store.list_leases()["active"]), 2)
+
+            # Releasing agent-b must keep agent-a active and still block exclusive timing
+            store.release("GPU-3333", pid=other_pid)
+            self.assertEqual(len(store.list_leases()["active"]), 1)
+            r3 = store.acquire("GPU-3333", mode="timing", owner="agent-c", pid=other_pid, shared=False)
+            self.assertFalse(r3["acquired"])
 
 
 if __name__ == "__main__":

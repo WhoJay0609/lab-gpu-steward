@@ -86,6 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_release = sub.add_parser("release", help="Release a cooperative GPU lease.")
     p_release.add_argument("--gpu-uuid", required=True)
+    p_release.add_argument("--pid", type=int, default=None)
     p_release.add_argument("--force", action="store_true")
     p_release.add_argument("--json", action="store_true", dest="as_json")
 
@@ -160,10 +161,10 @@ def _strip_leading_dashdash(cmd: list[str]) -> list[str]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    store = LeaseStore(Path(args.lease_dir) if args.lease_dir else None)
+    lease_dir = Path(args.lease_dir) if args.lease_dir else None
 
     if args.command == "mcp":
-        return serve_stdio()
+        return serve_stdio(default_lease_dir=lease_dir)
 
     if args.command == "install-config":
         snippets = generate_integration_snippets(command=args.launcher_command)
@@ -172,6 +173,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(format_integration_text(snippets))
         return 0
+
+    if args.command == "disk":
+        res = check_disk(args.path, min_free_gb=args.min_free_gb)
+        _emit(res, args.as_json)
+        return 0 if res.get("ok") else 2
+
+    if args.command == "gc":
+        res = plan_and_run_gc(
+            args.root,
+            apply=args.apply,
+            compress=not args.no_compress,
+            compress_min_mib=args.compress_min_mib,
+            extra_delete_patterns=tuple(args.extra_pattern),
+            ledger_path=args.ledger,
+            min_disk_gb=args.min_disk_gb,
+        )
+        _emit(res, args.as_json)
+        return 0 if res.get("ok") else 1
+
+    store = LeaseStore(lease_dir)
 
     if args.command == "status":
         snap = query_gpus()
@@ -184,7 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "select":
         snap = query_gpus()
-        leases = {item["gpu_uuid"]: item for item in store.list_leases()["active"]}
+        leases = store.active_by_gpu()
         res = select_gpu(
             snap,
             mode=args.mode,
@@ -213,7 +234,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if res.get("acquired") else 2
 
     if args.command == "release":
-        res = store.release(gpu_uuid=args.gpu_uuid, force=args.force)
+        res = store.release(gpu_uuid=args.gpu_uuid, pid=args.pid, force=args.force)
         _emit(res, args.as_json)
         return 0 if res.get("released") else 1
 
@@ -240,37 +261,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit(att, args.as_json)
         return 0 if att.get("clean") else 2
 
-    if args.command == "disk":
-        res = check_disk(args.path, min_free_gb=args.min_free_gb)
-        _emit(res, args.as_json)
-        return 0 if res.get("ok") else 2
-
-    if args.command == "gc":
-        res = plan_and_run_gc(
-            args.root,
-            apply=args.apply,
-            compress=not args.no_compress,
-            compress_min_mib=args.compress_min_mib,
-            extra_delete_patterns=tuple(args.extra_pattern),
-            ledger_path=args.ledger,
-            min_disk_gb=args.min_disk_gb,
-        )
-        _emit(res, args.as_json)
-        return 0 if res.get("ok") else 1
-
     if args.command == "vllm-launch":
         cmd = _strip_leading_dashdash(args.cmd)
         if not cmd:
             parser.error("Provide the vLLM command after `--`, e.g. `-- python3 -m vllm.entrypoints.openai.api_server ...`")
         snap = query_gpus()
-        gpu_uuid = args.gpu_uuid
-        if not gpu_uuid:
-            leases = {item["gpu_uuid"]: item for item in store.list_leases()["active"]}
-            sel = select_gpu(snap, mode="accuracy", min_free_mib=args.min_free_mib, active_leases=leases)
-            if not sel.get("ok"):
-                _emit({"ok": False, "status": "no_eligible_gpu", "selection": sel}, args.as_json)
-                return 2
-            gpu_uuid = sel["cuda_visible_devices"]
+        leases = store.active_by_gpu()
+        sel = select_gpu(
+            snap,
+            mode="accuracy",
+            min_free_mib=args.min_free_mib,
+            active_leases=leases,
+            target_uuid=args.gpu_uuid,
+        )
+        if not sel.get("ok"):
+            _emit({"ok": False, "status": "no_eligible_gpu", "selection": sel}, args.as_json)
+            return 2
+        gpu_uuid = sel["cuda_visible_devices"]
         gpu = next((g for g in snap.get("gpus", []) if g["uuid"] == gpu_uuid), None)
         ladder = parse_ladder(args.ladder)
         res = launch_with_ladder(
@@ -295,23 +302,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit({"ok": False, "error": "disk_gate_failed", "disk_pre": disk_pre}, args.as_json)
             return 2
         pre_snap = query_gpus()
-        leases = {item["gpu_uuid"]: item for item in store.list_leases()["active"]}
-        gpu_uuid = args.gpu_uuid
-        if not gpu_uuid:
-            sel = select_gpu(
-                pre_snap,
-                mode=args.mode,
-                min_free_mib=args.min_free_mib,
-                allow_small_mib=args.allow_small_mib,
-                max_sm_util=args.max_sm_util,
-                excluded_uuids=set(args.exclude_uuid),
-                active_leases=leases,
-                protected_process_patterns=tuple(args.protect_process),
-            )
-            if not sel.get("ok"):
-                _emit({"ok": False, "error": "no_eligible_gpu", "selection": sel}, args.as_json)
-                return 2
-            gpu_uuid = sel["cuda_visible_devices"]
+        leases = store.active_by_gpu()
+        sel = select_gpu(
+            pre_snap,
+            mode=args.mode,
+            min_free_mib=args.min_free_mib,
+            allow_small_mib=args.allow_small_mib,
+            max_sm_util=args.max_sm_util,
+            excluded_uuids=set(args.exclude_uuid),
+            active_leases=leases,
+            protected_process_patterns=tuple(args.protect_process),
+            target_uuid=args.gpu_uuid,
+        )
+        if not sel.get("ok"):
+            _emit({"ok": False, "error": "no_eligible_gpu", "selection": sel}, args.as_json)
+            return 2
+        gpu_uuid = sel["cuda_visible_devices"]
 
         lease_res = store.acquire(
             gpu_uuid=gpu_uuid,
@@ -328,7 +334,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = gpu_uuid
         try:
-            proc = subprocess.run(cmd, env=env, check=False)
+            child_stdout = sys.stderr if args.as_json else None
+            proc = subprocess.run(cmd, env=env, stdout=child_stdout, check=False)
             rc = proc.returncode
         finally:
             elapsed = time.monotonic() - t0

@@ -189,15 +189,16 @@ def query_gpus(
 
     gpu_rows = parse_gpu_csv(out)
 
-    app_rc, app_out, _ = runner(
+    app_rc, app_out, app_err = runner(
         [
             "nvidia-smi",
             "--query-compute-apps=gpu_uuid,pid,process_name,used_gpu_memory",
             "--format=csv,noheader,nounits",
         ]
     )
+    process_query_ok = app_rc == 0
     apps_by_uuid: dict[str, list[ComputeProcess]] = {}
-    if app_rc == 0 and app_out.strip():
+    if process_query_ok and app_out.strip():
         for proc in parse_compute_apps_csv(app_out, pid_resolver=pid_resolver):
             apps_by_uuid.setdefault(proc.gpu_uuid, []).append(proc)
 
@@ -218,6 +219,8 @@ def query_gpus(
 
     return {
         "ok": True,
+        "process_query_ok": process_query_ok,
+        "process_query_error": None if process_query_ok else (app_err.strip() or f"compute-apps query exited {app_rc}"),
         "hostname": socket.gethostname(),
         "current_user": os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),

@@ -13,6 +13,19 @@ def _matches_any_substring(text: str | None, patterns: Iterable[str]) -> bool:
     return any(p.lower() in lowered for p in patterns if p)
 
 
+def _normalize_leases_for_gpu(active_leases: dict | None, uuid: str) -> list[dict]:
+    if not active_leases:
+        return []
+    val = active_leases.get(uuid)
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return [x for x in val if isinstance(x, dict)]
+    if isinstance(val, dict):
+        return [val]
+    return []
+
+
 def evaluate_gpu_for_timing(
     gpu: dict,
     *,
@@ -20,8 +33,10 @@ def evaluate_gpu_for_timing(
     max_sm_util: int = 5,
     max_idle_mib: int = 1024,
     excluded_uuids: set[str] | None = None,
-    active_leases: dict[str, dict] | None = None,
+    active_leases: dict | None = None,
     protected_process_patterns: tuple[str, ...] = (),
+    allow_shared: bool = True,
+    process_query_ok: bool = True,
 ) -> dict:
     """Assess whether a single GPU is clean enough for wall-clock timing runs."""
     uuid = gpu["uuid"]
@@ -31,18 +46,24 @@ def evaluate_gpu_for_timing(
     if excluded_uuids and uuid in excluded_uuids:
         reasons.append("excluded_by_policy")
 
-    lease = (active_leases or {}).get(uuid)
-    if lease is not None:
+    if not process_query_ok:
+        reasons.append("process_telemetry_unavailable")
+
+    for lease in _normalize_leases_for_gpu(active_leases, uuid):
         reasons.append(f"leased_by:{lease.get('owner')}(pid={lease.get('pid')},mode={lease.get('mode')})")
 
     sm_util = gpu.get("utilization_gpu_pct")
-    if sm_util is not None and sm_util > max_sm_util:
+    if sm_util is None:
+        reasons.append("sm_util_unavailable")
+    elif sm_util > max_sm_util:
         reasons.append(f"sm_util_above_threshold:{sm_util}%>{max_sm_util}%")
 
     processes = gpu.get("processes") or []
     small_residents: list[dict] = []
+    accounted_mib = 0
     for proc in processes:
         mem = int(proc.get("used_memory_mib") or 0)
+        accounted_mib += mem
         name = proc.get("process_name") or ""
         cmdline = proc.get("cmdline") or ""
         if protected_process_patterns and (
@@ -63,9 +84,14 @@ def evaluate_gpu_for_timing(
                 }
             )
 
-    if not processes and int(gpu.get("memory_used_mib") or 0) > max_idle_mib:
+    if small_residents and not allow_shared:
+        reasons.append("small_resident_present_and_sharing_disabled")
+
+    used_mib = int(gpu.get("memory_used_mib") or 0)
+    unexplained_mib = max(0, used_mib - accounted_mib)
+    if unexplained_mib > max_idle_mib:
         reasons.append(
-            f"unattributed_vram_in_use:{gpu.get('memory_used_mib')}MiB>{max_idle_mib}MiB"
+            f"unattributed_vram_in_use:{unexplained_mib}MiB>{max_idle_mib}MiB"
         )
 
     if small_residents and not reasons:
@@ -77,8 +103,8 @@ def evaluate_gpu_for_timing(
         "gpu_name": gpu["name"],
         "eligible": len(reasons) == 0,
         "clean": len(reasons) == 0,
-        "shared_gpu": len(small_residents) > 0,
-        "memory_used_mib": gpu["memory_used_mib"],
+        "shared_gpu": len(processes) > 0,
+        "memory_used_mib": used_mib,
         "memory_free_mib": gpu["memory_free_mib"],
         "utilization_gpu_pct": sm_util,
         "small_residents": small_residents,
@@ -92,7 +118,7 @@ def evaluate_gpu_for_accuracy(
     *,
     min_free_mib: int = 16000,
     excluded_uuids: set[str] | None = None,
-    active_leases: dict[str, dict] | None = None,
+    active_leases: dict | None = None,
     protected_process_patterns: tuple[str, ...] = (),
     allow_shared: bool = True,
 ) -> dict:
@@ -104,9 +130,10 @@ def evaluate_gpu_for_accuracy(
     if excluded_uuids and uuid in excluded_uuids:
         reasons.append("excluded_by_policy")
 
-    lease = (active_leases or {}).get(uuid)
-    if lease is not None and not lease.get("shared"):
-        reasons.append(f"exclusively_leased_by:{lease.get('owner')}(pid={lease.get('pid')})")
+    gpu_leases = _normalize_leases_for_gpu(active_leases, uuid)
+    for lease in gpu_leases:
+        if not lease.get("shared"):
+            reasons.append(f"exclusively_leased_by:{lease.get('owner')}(pid={lease.get('pid')})")
 
     free_mib = int(gpu.get("memory_free_mib") or 0)
     if free_mib < min_free_mib:
@@ -122,9 +149,9 @@ def evaluate_gpu_for_accuracy(
         ):
             reasons.append(f"protected_resident_process:{name}(pid={proc.get('pid')})")
 
-    is_shared = len(processes) > 0
+    is_shared = len(processes) > 0 or len(gpu_leases) > 0
     if is_shared and not allow_shared:
-        reasons.append("gpu_has_running_processes_and_sharing_disabled")
+        reasons.append("gpu_has_running_processes_or_leases_and_sharing_disabled")
     elif is_shared and not reasons:
         warnings.append("shared_gpu_true")
 
@@ -152,11 +179,12 @@ def select_gpu(
     max_sm_util: int = 5,
     max_idle_mib: int = 1024,
     excluded_uuids: set[str] | None = None,
-    active_leases: dict[str, dict] | None = None,
+    active_leases: dict | None = None,
     protected_process_patterns: tuple[str, ...] = (),
     allow_shared: bool = True,
+    target_uuid: str | None = None,
 ) -> dict:
-    """Select the best GPU UUID under timing or accuracy mode."""
+    """Select the best GPU UUID under timing or accuracy mode (optionally constrained to target_uuid)."""
     if not snapshot.get("ok"):
         return {
             "selected": None,
@@ -166,8 +194,13 @@ def select_gpu(
             "candidates": [],
         }
 
+    process_query_ok = bool(snapshot.get("process_query_ok", True))
+    gpus = snapshot.get("gpus", [])
+    if target_uuid is not None:
+        gpus = [g for g in gpus if g["uuid"] == target_uuid]
+
     candidates: list[dict] = []
-    for gpu in snapshot.get("gpus", []):
+    for gpu in gpus:
         if mode == "timing":
             ev = evaluate_gpu_for_timing(
                 gpu,
@@ -177,6 +210,8 @@ def select_gpu(
                 excluded_uuids=excluded_uuids,
                 active_leases=active_leases,
                 protected_process_patterns=protected_process_patterns,
+                allow_shared=allow_shared,
+                process_query_ok=process_query_ok,
             )
             if ev["eligible"] and ev["memory_free_mib"] < min_free_mib:
                 ev["eligible"] = False
@@ -240,6 +275,9 @@ def build_attestation(
         else None
     )
 
+    pre_proc_ok = bool(pre_snapshot.get("process_query_ok", True))
+    post_proc_ok = bool(post_snapshot.get("process_query_ok", True)) if post_snapshot is not None else True
+
     reasons: list[str] = []
     if pre_gpu is None:
         reasons.append(f"gpu_not_found_pre:{gpu_uuid}")
@@ -250,6 +288,7 @@ def build_attestation(
             allow_small_mib=allow_small_mib,
             max_sm_util=max_sm_util,
             max_idle_mib=max_idle_mib,
+            process_query_ok=pre_proc_ok,
         )
         if mode == "timing" and not pre_eval["clean"]:
             reasons.extend([f"pre:{r}" for r in pre_eval["reasons"]])
@@ -269,6 +308,7 @@ def build_attestation(
                 allow_small_mib=allow_small_mib,
                 max_sm_util=max_sm_util,
                 max_idle_mib=max_idle_mib,
+                process_query_ok=post_proc_ok,
             )
             if mode == "timing" and not post_eval["clean"]:
                 reasons.extend([f"post:{r}" for r in post_eval["reasons"]])
@@ -278,6 +318,7 @@ def build_attestation(
         (pre_eval and pre_eval.get("shared_gpu"))
         or (post_eval and post_eval.get("shared_gpu"))
     )
+    valid_for_timing = (mode == "timing") and clean
 
     return {
         "schema_version": 1,
@@ -286,6 +327,8 @@ def build_attestation(
         "mode": mode,
         "gpu_uuid": gpu_uuid,
         "clean": clean,
+        "valid_for_timing_claims": valid_for_timing,
+        "interference_detected": not clean,
         "shared_gpu": shared_gpu,
         "reasons": reasons,
         "command": command,

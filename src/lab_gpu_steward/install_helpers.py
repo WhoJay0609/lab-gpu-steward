@@ -26,12 +26,12 @@ def generate_integration_snippets(command: str = "lab-gpu-steward", repo_path: s
         "codex": (
             'skill_link="${CODEX_HOME:-$HOME/.codex}/skills/lab-gpu-steward"\n'
             'mkdir -p "$(dirname "$skill_link")"\n'
-            f'ln -s -- "{repo_root}" "$skill_link"'
+            f'ln -sfn -- "{repo_root}" "$skill_link"'
         ),
         "antigravity": (
             'skill_link="$HOME/.gemini/config/skills/lab-gpu-steward"\n'
             'mkdir -p "$(dirname "$skill_link")"\n'
-            f'ln -s -- "{repo_root}" "$skill_link"'
+            f'ln -sfn -- "{repo_root}" "$skill_link"'
         ),
     }
     return {

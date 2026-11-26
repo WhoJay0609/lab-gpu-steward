@@ -1,6 +1,6 @@
 interface:
   display_name: "Lab GPU Steward"
-  short_description: "Shared GPU UUID selection, timing attestation, vLLM ladder, and evidence-safe GC"
+  short_description: "Shared GPU UUID selection, timing attestation & vLLM ladder."
   default_prompt: "Use $lab-gpu-steward to inspect GPU UUIDs, select an eligible GPU for timing or accuracy mode, or dry-run evidence-safe artifact GC."
 
 policy:
